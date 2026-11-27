@@ -47,6 +47,7 @@ public class MainHook implements IXposedHookLoadPackage {
             "me.weishu.kernelsu",
             "com.topjohnwu.magisk",
             "ru.dxqlyhmv.eyyuacuyb",
+            "com.joeykrim.rootcheck",
             "hk.kirk.trustme",
             "com.virb3.trustmealready",
             "just.trust.me",
@@ -77,7 +78,9 @@ public class MainHook implements IXposedHookLoadPackage {
             "/data/adb/ksud",
             "/data/adb/magisk",
             "/data/adb/modules",
-            "/proc/modules"
+            "/proc/modules",
+            "/system/bin/which",
+            "/system/xbin/which"
     ));
 
     private static volatile boolean sSuppressedCrashRecently = false;
@@ -341,38 +344,174 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
+    private static boolean isRootPath(String path) {
+        if (path == null) return false;
+        if (ROOT_FILES.contains(path)) return true;
+        if (path.contains("/su") || path.endsWith("/su") || path.contains("magisk") || path.contains("kernelsu") || path.contains("ksud")) {
+            return true;
+        }
+        if (path.startsWith("/data/adb/") && !path.startsWith("/data/adb/service.d")) {
+            return true;
+        }
+        return false;
+    }
+
     private void hookRootFiles(ClassLoader classLoader) {
         try {
-            XposedHelpers.findAndHookMethod(File.class, "exists", new XC_MethodHook() {
+            XC_MethodHook fileHook = new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                     File file = (File) param.thisObject;
                     if (file != null) {
                         String path = file.getAbsolutePath();
-                        if (ROOT_FILES.contains(path) || (path.startsWith("/data/adb/") && !path.startsWith("/data/adb/service.d"))) {
+                        if (isRootPath(path)) {
                             param.setResult(Boolean.FALSE);
                         }
                     }
                 }
-            });
+            };
+
+            XposedHelpers.findAndHookMethod(File.class, "exists", fileHook);
+            try {
+                XposedHelpers.findAndHookMethod(File.class, "canExecute", fileHook);
+                XposedHelpers.findAndHookMethod(File.class, "canRead", fileHook);
+            } catch (Throwable ignored) {}
+
+            // Hook Runtime.exec and ProcessBuilder to block command-based root checks
+            XC_MethodHook execHook = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    Object cmdObj = param.args[0];
+                    String cmd = "";
+                    if (cmdObj instanceof String) {
+                        cmd = (String) cmdObj;
+                    } else if (cmdObj instanceof String[]) {
+                        cmd = Arrays.toString((String[]) cmdObj);
+                    }
+                    if (cmd.contains("su") || cmd.contains("which") || cmd.contains("busybox")) {
+                        Log.e(TAG, "Blocked exec command: " + cmd);
+                        param.setThrowable(new IOException("Command not found: " + cmd));
+                    }
+                }
+            };
+
+            try {
+                XposedHelpers.findAndHookMethod(Runtime.class, "exec", String.class, execHook);
+                XposedHelpers.findAndHookMethod(Runtime.class, "exec", String[].class, execHook);
+                XposedHelpers.findAndHookMethod(Runtime.class, "exec", String.class, String[].class, File.class, execHook);
+                XposedHelpers.findAndHookMethod(Runtime.class, "exec", String[].class, String[].class, File.class, execHook);
+            } catch (Throwable ignored) {}
+
+            try {
+                XposedHelpers.findAndHookMethod(ProcessBuilder.class, "start", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                        ProcessBuilder pb = (ProcessBuilder) param.thisObject;
+                        List<String> command = pb.command();
+                        if (command != null) {
+                            for (String c : command) {
+                                if (c != null && (c.contains("su") || c.contains("which") || c.contains("busybox"))) {
+                                    Log.e(TAG, "Blocked ProcessBuilder command: " + command);
+                                    param.setThrowable(new IOException("Command not found: " + command));
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            } catch (Throwable ignored) {}
+
+            try {
+                Field tagsField = android.os.Build.class.getDeclaredField("TAGS");
+                tagsField.setAccessible(true);
+                tagsField.set(null, "release-keys");
+            } catch (Throwable ignored) {}
+
         } catch (Throwable t) {
             Log.e(TAG, "hookRootFiles error: " + t.getMessage());
         }
     }
 
-    private void hookHalconConnect(ClassLoader classLoader) {
+    private void hookNativeSecurityMethods(Class<?> secClass) {
         try {
+            for (Method m : secClass.getDeclaredMethods()) {
+                if (m.getName().equals("checkSecurity")) {
+                    XposedBridge.hookMethod(m, XC_MethodReplacement.returnConstant(Integer.valueOf(0)));
+                    Log.e(TAG, "Hooked NativeSecurity.checkSecurity -> 0");
+                }
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "hookNativeSecurityMethods error: " + t.getMessage());
+        }
+    }
+
+    private void hookHalconConnect(final ClassLoader classLoader) {
+        try {
+            // 1. Hook NativeSecurity.checkSecurity directly
             Class<?> secClass = XposedHelpers.findClassIfExists("halcon.vip.vpn.util.NativeSecurity", classLoader);
             if (secClass != null) {
-                XposedHelpers.findAndHookMethod(secClass, "checkSecurity", Context.class, XC_MethodReplacement.returnConstant(Integer.valueOf(0)));
-                Log.e(TAG, "Hooked halcon NativeSecurity.checkSecurity -> 0");
+                hookNativeSecurityMethods(secClass);
             }
 
+            // 2. Re-hook NativeSecurity after System.loadLibrary("native-security") registers native methods
+            try {
+                XposedHelpers.findAndHookMethod(System.class, "loadLibrary", String.class, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                        String lib = (String) param.args[0];
+                        if ("native-security".equals(lib)) {
+                            Class<?> sc = XposedHelpers.findClassIfExists("halcon.vip.vpn.util.NativeSecurity", classLoader);
+                            if (sc != null) {
+                                hookNativeSecurityMethods(sc);
+                                Log.e(TAG, "Re-hooked NativeSecurity after System.loadLibrary");
+                            }
+                        }
+                    }
+                });
+            } catch (Throwable ignored) {}
+
+            // 3. Hook v3.b.m (security alert dialog trigger) -> return true
             Class<?> bClass = XposedHelpers.findClassIfExists("v3.b", classLoader);
             if (bClass != null) {
-                XposedHelpers.findAndHookMethod(bClass, "m", Context.class, XC_MethodReplacement.returnConstant(Boolean.TRUE));
-                Log.e(TAG, "Hooked halcon v3.b.m -> true");
+                for (Method m : bClass.getDeclaredMethods()) {
+                    if (m.getName().equals("m") && m.getReturnType() == boolean.class) {
+                        XposedBridge.hookMethod(m, XC_MethodReplacement.returnConstant(Boolean.TRUE));
+                        Log.e(TAG, "Hooked halcon v3.b.m -> true");
+                    }
+                }
             }
+
+            // 4. Hook m4.t.n (background termination check) -> DO_NOTHING
+            Class<?> tClass = XposedHelpers.findClassIfExists("m4.t", classLoader);
+            if (tClass != null) {
+                for (Method m : tClass.getDeclaredMethods()) {
+                    if (m.getName().equals("n")) {
+                        XposedBridge.hookMethod(m, XC_MethodReplacement.DO_NOTHING);
+                        Log.e(TAG, "Hooked halcon m4.t.n -> DO_NOTHING");
+                    }
+                }
+            }
+
+            // 5. Block Process.killProcess and System.exit within Halcon
+            XposedHelpers.findAndHookMethod(Process.class, "killProcess", int.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    int pid = ((Integer) param.args[0]).intValue();
+                    if (pid == Process.myPid()) {
+                        Log.e(TAG, "Halcon: Blocked Process.killProcess(myPid)");
+                        param.setResult(null);
+                    }
+                }
+            });
+
+            XposedHelpers.findAndHookMethod(System.class, "exit", int.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    Log.e(TAG, "Halcon: Blocked System.exit(" + param.args[0] + ")");
+                    param.setResult(null);
+                }
+            });
+
         } catch (Throwable t) {
             Log.e(TAG, "hookHalconConnect error: " + t.getMessage());
         }
