@@ -190,6 +190,12 @@ public class MainHook implements IXposedHookLoadPackage {
         if (e instanceof ArithmeticException) {
             return true;
         }
+        if (e instanceof UnsatisfiedLinkError) {
+            String msg = e.getMessage();
+            if (msg != null && (msg.contains("forcedark") || msg.contains("libforcedarkimpl.so"))) {
+                return true;
+            }
+        }
         String msg = e.getMessage();
         if (msg != null && (msg.contains("divide by zero") || msg.contains("/ by zero") || msg.contains("zero") || msg.contains("1461490835"))) {
             return true;
@@ -198,7 +204,7 @@ public class MainHook implements IXposedHookLoadPackage {
         if (traces != null) {
             for (StackTraceElement ste : traces) {
                 String cls = ste.getClassName();
-                if (cls.startsWith("o.oood") || cls.startsWith("o.rrr") || cls.contains("behaviosec") || cls.contains("threatmetrix") || cls.contains("InitProvider")) {
+                if (cls.startsWith("o.oood") || cls.startsWith("o.rrr") || cls.contains("behaviosec") || cls.contains("threatmetrix") || cls.contains("InitProvider") || cls.contains("ForceDark")) {
                     return true;
                 }
             }
@@ -452,23 +458,6 @@ public class MainHook implements IXposedHookLoadPackage {
             if (secClass != null) {
                 hookNativeSecurityMethods(secClass);
             }
-
-            // 2. Re-hook NativeSecurity after System.loadLibrary("native-security") registers native methods
-            try {
-                XposedHelpers.findAndHookMethod(System.class, "loadLibrary", String.class, new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                        String lib = (String) param.args[0];
-                        if ("native-security".equals(lib)) {
-                            Class<?> sc = XposedHelpers.findClassIfExists("halcon.vip.vpn.util.NativeSecurity", classLoader);
-                            if (sc != null) {
-                                hookNativeSecurityMethods(sc);
-                                Log.e(TAG, "Re-hooked NativeSecurity after System.loadLibrary");
-                            }
-                        }
-                    }
-                });
-            } catch (Throwable ignored) {}
 
             // 3. Hook v3.b.m (security alert dialog trigger) -> return true
             Class<?> bClass = XposedHelpers.findClassIfExists("v3.b", classLoader);
