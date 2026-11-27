@@ -108,7 +108,9 @@ public class MainHook implements IXposedHookLoadPackage {
         hookRootFiles(lpparam.classLoader);
         hookActivityManager(lpparam.classLoader);
 
-        if ("mx.com.cfe.cfecontigo".equals(lpparam.packageName)) {
+        if ("com.halcon.connect".equals(lpparam.packageName)) {
+            hookHalconConnect(lpparam.classLoader);
+        } else if ("mx.com.cfe.cfecontigo".equals(lpparam.packageName)) {
             hookCfeContigo(lpparam.classLoader);
         }
     }
@@ -492,6 +494,102 @@ public class MainHook implements IXposedHookLoadPackage {
             });
         } catch (Throwable t) {
             Log.e(TAG, "hookRootFiles error: " + t.getMessage());
+        }
+    }
+
+    private void hookHalconConnect(ClassLoader classLoader) {
+        try {
+            // 1. Hook halcon.vip.vpn.util.NativeSecurity methods
+            Class<?> secClass = XposedHelpers.findClassIfExists("halcon.vip.vpn.util.NativeSecurity", classLoader);
+            if (secClass != null) {
+                for (Method m : secClass.getDeclaredMethods()) {
+                    if ("checkSecurity".equals(m.getName())) {
+                        XposedBridge.hookMethod(m, XC_MethodReplacement.returnConstant(Integer.valueOf(0)));
+                        Log.e(TAG, "Hooked halcon NativeSecurity." + m.getName() + " -> 0");
+                    }
+                }
+            }
+
+            // Also intercept System.loadLibrary to re-hook native methods once libnative-security is loaded
+            XposedHelpers.findAndHookMethod(System.class, "loadLibrary", String.class, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    String lib = (String) param.args[0];
+                    if ("native-security".equals(lib)) {
+                        try {
+                            Class<?> sc = XposedHelpers.findClassIfExists("halcon.vip.vpn.util.NativeSecurity", classLoader);
+                            if (sc != null) {
+                                for (Method m : sc.getDeclaredMethods()) {
+                                    if ("checkSecurity".equals(m.getName())) {
+                                        XposedBridge.hookMethod(m, XC_MethodReplacement.returnConstant(Integer.valueOf(0)));
+                                        Log.e(TAG, "Re-hooked halcon NativeSecurity." + m.getName() + " after loadLibrary -> 0");
+                                    }
+                                }
+                            }
+                        } catch (Throwable t) {
+                            Log.e(TAG, "Re-hook NativeSecurity error: " + t.getMessage());
+                        }
+                    }
+                }
+            });
+
+            // 2. Hook v3.b.m (Security check validator in SplashActivity and SocksHttpMainActivity)
+            Class<?> bClass = XposedHelpers.findClassIfExists("v3.b", classLoader);
+            if (bClass != null) {
+                for (Method m : bClass.getDeclaredMethods()) {
+                    if ("m".equals(m.getName()) && m.getReturnType().equals(boolean.class)) {
+                        XposedBridge.hookMethod(m, XC_MethodReplacement.returnConstant(Boolean.TRUE));
+                        Log.e(TAG, "Hooked halcon v3.b." + m.getName() + " (" + Arrays.toString(m.getParameterTypes()) + ") -> true");
+                    }
+                }
+            }
+
+            // 3. Hook m4.t.n (Security check in background VIP sync that kills the process)
+            Class<?> tClass = XposedHelpers.findClassIfExists("m4.t", classLoader);
+            if (tClass != null) {
+                for (Method m : tClass.getDeclaredMethods()) {
+                    if ("n".equals(m.getName())) {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                                Log.e(TAG, "m4.t.n called -> bypassing security check kill");
+                            }
+                        });
+                        Log.e(TAG, "Hooked halcon m4.t.n");
+                    }
+                }
+            }
+
+            // 4. Hook m4.n.onClick (The dialog button click that invokes finishAffinity & killProcess)
+            Class<?> nClass = XposedHelpers.findClassIfExists("m4.n", classLoader);
+            if (nClass != null) {
+                for (Method m : nClass.getDeclaredMethods()) {
+                    if ("onClick".equals(m.getName())) {
+                        XposedBridge.hookMethod(m, XC_MethodReplacement.returnConstant(null));
+                        Log.e(TAG, "Hooked halcon m4.n.onClick -> NOP");
+                    }
+                }
+            }
+
+            // 5. Hook Z3.a (Halcon's UncaughtExceptionHandler that starts ExceptionActivity and kills process)
+            Class<?> zClass = XposedHelpers.findClassIfExists("Z3.a", classLoader);
+            if (zClass != null) {
+                for (Method m : zClass.getDeclaredMethods()) {
+                    if ("uncaughtException".equals(m.getName())) {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                                Log.e(TAG, "Intercepted Z3.a.uncaughtException -> prevented self kill");
+                                param.setResult(null);
+                            }
+                        });
+                        Log.e(TAG, "Hooked halcon Z3.a.uncaughtException -> NOP");
+                    }
+                }
+            }
+
+        } catch (Throwable t) {
+            Log.e(TAG, "hookHalconConnect error: " + t.getMessage());
         }
     }
 
