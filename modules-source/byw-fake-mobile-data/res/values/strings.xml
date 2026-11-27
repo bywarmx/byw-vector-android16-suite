@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">bywZero Fake Mobile Data</string>
+    <string-array name="xposedscope">
+        <item>android</item>
+    </string-array>
+</resources>

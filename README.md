@@ -16,14 +16,20 @@ Estructura completa del módulo KernelSU/Magisk de Vector Framework v2.2 (Build 
 
 ### 2. `modules-apks/`
 Colección de módulos instalados y respaldados:
-- **`byw.bypass.devsniffer.apk`**: Módulo `bywZero Dev & Sniffer Bypass` v1.0. Neutraliza detección de opciones de desarrollador, depuración USB, y oculta sniffers/herramientas de análisis de tráfico (PCAPdroid, HTTP Canary, Packet Capture, etc.) y flags VPN.
+- **`byw.fake.mobiledata.apk`**: Módulo `bywZero Fake Mobile Data` v1.0. Simula conexión de datos móviles permanentes (LTE/4G/5G) sobre Wi-Fi. Falsifica `NetworkCapabilities`, `NetworkInfo`, `ConnectivityManager`, `TelephonyManager` y enmascara `WifiManager`.
+- **`byw.bypass.devsniffer.apk`**: Módulo `bywZero Dev & Sniffer Bypass` v1.0. Neutraliza detección de opciones de desarrollador, depuración USB, root/KernelSU/Magisk, ContentProviders instrumentados por DexGuard, y oculta sniffers/herramientas de análisis de tráfico (PCAPdroid, HTTP Canary, Packet Capture, etc.) y flags VPN.
 - **`ru.dxqlyhmv.eyyuacuyb_hma.apk`**: Hide My Applist (HMA) v12.10.12 con paquete ofuscado.
 - **`hk.kirk.trustme.apk`**: TrustMe v1.3.0 (Bypass universal de SSL Certificate Pinning).
 - **`just.trust.me.apk`**: JustTrustMe v0.2 (Bypass de validación de certificados SSL).
 - **`com.virb3.trustmealready.apk`**: TrustMeAlready v1.11 (Deshabilita verificación SSL a nivel de socket/red).
 - **`org.matrix.vector.manager.apk`**: Administrador oficial de Vector.
 
-### 3. `scripts/`
+### 3. `modules-source/`
+Código fuente completo listo para compilar con `build.sh`:
+- **`byw-fake-mobile-data/`**: Código Java, AndroidManifest, stubs Xposed y script de compilación del simulador de datos móviles.
+- **`byw-devsniffer-bypass/`**: Código fuente de bypass de opciones de desarrollador, root y sniffers.
+
+### 4. `scripts/`
 - **`fix_vector_android16.sh`**: Corrige en vivo las reglas de SELinux, re-etiqueta directorios y reinicia `vectord` forzando el enlace Binder.
 - **`soft_reboot_keep_root.sh`**: Realiza un reinicio suave del espacio de usuario (Zygote + System Server) **sin reiniciar el kernel de Linux**, preservando el **Root Temporal (LKM / Boot live patch)**.
 
