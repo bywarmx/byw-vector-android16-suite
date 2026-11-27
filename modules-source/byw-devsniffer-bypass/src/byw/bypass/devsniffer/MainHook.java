@@ -1,5 +1,6 @@
 package byw.bypass.devsniffer;
 
+import android.app.ActivityManager;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
@@ -34,6 +35,8 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final Set<String> BLOCKED_PACKAGES = new HashSet<String>(Arrays.asList(
             "com.emanuelef.remote_capture",
             "com.pcapdroid.mitm",
+            "com.byw.pwardroid",
+            "com.byw.netmanager",
             "app.greyshirts.sslcapture",
             "com.guoshi.httpcanary",
             "com.guoshi.httpcanary.premium",
@@ -96,7 +99,9 @@ public class MainHook implements IXposedHookLoadPackage {
         hookCrashSuppression();
         hookSettings(lpparam.classLoader);
         hookPackageManager(lpparam.classLoader);
-        hookNetworkCapabilities(lpparam.classLoader);
+        if (!"com.halcon.connect".equals(lpparam.packageName)) {
+            hookNetworkCapabilities(lpparam.classLoader);
+        }
         hookRootFiles(lpparam.classLoader);
 
         if ("com.halcon.connect".equals(lpparam.packageName)) {
@@ -325,6 +330,58 @@ public class MainHook implements IXposedHookLoadPackage {
                     }
                 }
             });
+
+            Class<?> amClass = XposedHelpers.findClassIfExists("android.app.ActivityManager", classLoader);
+            if (amClass != null) {
+                try {
+                    XposedHelpers.findAndHookMethod(amClass, "getRunningAppProcesses", new XC_MethodHook() {
+                        @Override
+                        @SuppressWarnings("unchecked")
+                        protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                            List<ActivityManager.RunningAppProcessInfo> list = (List<ActivityManager.RunningAppProcessInfo>) param.getResult();
+                            if (list != null) {
+                                List<ActivityManager.RunningAppProcessInfo> filtered = new ArrayList<ActivityManager.RunningAppProcessInfo>();
+                                for (ActivityManager.RunningAppProcessInfo info : list) {
+                                    if (info != null && info.processName != null && !BLOCKED_PACKAGES.contains(info.processName)) {
+                                        boolean blocked = false;
+                                        if (info.pkgList != null) {
+                                            for (String p : info.pkgList) {
+                                                if (BLOCKED_PACKAGES.contains(p)) {
+                                                    blocked = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if (!blocked) {
+                                            filtered.add(info);
+                                        }
+                                    }
+                                }
+                                param.setResult(filtered);
+                            }
+                        }
+                    });
+                } catch (Throwable ignored) {}
+
+                try {
+                    XposedHelpers.findAndHookMethod(amClass, "getRunningServices", int.class, new XC_MethodHook() {
+                        @Override
+                        @SuppressWarnings("unchecked")
+                        protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                            List<ActivityManager.RunningServiceInfo> list = (List<ActivityManager.RunningServiceInfo>) param.getResult();
+                            if (list != null) {
+                                List<ActivityManager.RunningServiceInfo> filtered = new ArrayList<ActivityManager.RunningServiceInfo>();
+                                for (ActivityManager.RunningServiceInfo s : list) {
+                                    if (s != null && s.service != null && !BLOCKED_PACKAGES.contains(s.service.getPackageName()) && !BLOCKED_PACKAGES.contains(s.process)) {
+                                        filtered.add(s);
+                                    }
+                                }
+                                param.setResult(filtered);
+                            }
+                        }
+                    });
+                } catch (Throwable ignored) {}
+            }
 
         } catch (Throwable t) {
             Log.e(TAG, "hookPackageManager error: " + t.getMessage());
