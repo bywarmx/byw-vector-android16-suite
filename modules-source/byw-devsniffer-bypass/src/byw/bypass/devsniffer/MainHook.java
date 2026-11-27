@@ -1,21 +1,29 @@
 package byw.bypass.devsniffer;
 
+import android.app.Activity;
+import android.app.ActivityManager;
 import android.content.ContentResolver;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
+import android.net.NetworkInfo;
 import android.os.Process;
 import android.provider.Settings;
 import android.util.Log;
 
 import java.io.File;
-import java.io.IOException;
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.net.NetworkInterface;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -40,6 +48,8 @@ public class MainHook implements IXposedHookLoadPackage {
             "com.minhui.networkcapture",
             "com.minhui.networkcapture.pro",
             "jp.co.taosoftware.android.packetcapture",
+            "com.evbadrit.networklog",
+            "org.proxydroid",
             "de.robv.android.xposed.installer",
             "io.va.exposed",
             "org.matrix.vector.manager",
@@ -94,7 +104,9 @@ public class MainHook implements IXposedHookLoadPackage {
         hookSettings(lpparam.classLoader);
         hookPackageManager(lpparam.classLoader);
         hookNetworkCapabilities(lpparam.classLoader);
+        hookNetworkInterfaces(lpparam.classLoader);
         hookRootFiles(lpparam.classLoader);
+        hookActivityManager(lpparam.classLoader);
 
         if ("com.halcon.connect".equals(lpparam.packageName)) {
             hookHalconConnect(lpparam.classLoader);
@@ -133,24 +145,41 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
             });
 
+            // Prevent app from intentionally terminating itself via Process.killProcess
             XposedHelpers.findAndHookMethod(Process.class, "killProcess", int.class, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                     int pid = ((Integer) param.args[0]).intValue();
-                    if (pid == Process.myPid() && sSuppressedCrashRecently) {
-                        Log.e(TAG, "Blocked Process.killProcess triggered by suppressed crash");
+                    if (pid == Process.myPid()) {
+                        Log.e(TAG, "BLOCKED Process.killProcess(myPid=" + pid + ")");
                         param.setResult(null);
                     }
                 }
             });
 
+            // Prevent app from terminating itself via System.exit
             XposedHelpers.findAndHookMethod(System.class, "exit", int.class, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                    if (sSuppressedCrashRecently) {
-                        Log.e(TAG, "Blocked System.exit triggered by suppressed crash");
-                        param.setResult(null);
-                    }
+                    Log.e(TAG, "BLOCKED System.exit(" + param.args[0] + ")");
+                    param.setResult(null);
+                }
+            });
+
+            // Prevent app from terminating itself via Runtime.exit / halt
+            XposedHelpers.findAndHookMethod(Runtime.class, "exit", int.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    Log.e(TAG, "BLOCKED Runtime.exit(" + param.args[0] + ")");
+                    param.setResult(null);
+                }
+            });
+
+            XposedHelpers.findAndHookMethod(Runtime.class, "halt", int.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    Log.e(TAG, "BLOCKED Runtime.halt(" + param.args[0] + ")");
+                    param.setResult(null);
                 }
             });
 
@@ -211,7 +240,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                         String name = (String) param.args[1];
-                        if ("development_settings_enabled".equals(name) || "adb_enabled".equals(name)) {
+                        if ("development_settings_enabled".equals(name) || "adb_enabled".equals(name) || "vpn_enabled".equals(name)) {
                             param.setResult(Integer.valueOf(0));
                         }
                     }
@@ -224,7 +253,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                         String name = (String) param.args[1];
-                        if ("development_settings_enabled".equals(name) || "adb_enabled".equals(name)) {
+                        if ("development_settings_enabled".equals(name) || "adb_enabled".equals(name) || "vpn_enabled".equals(name)) {
                             param.setResult("0");
                         }
                     }
@@ -239,7 +268,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                         String name = (String) param.args[1];
-                        if ("development_settings_enabled".equals(name) || "adb_enabled".equals(name)) {
+                        if ("development_settings_enabled".equals(name) || "adb_enabled".equals(name) || "vpn_enabled".equals(name)) {
                             param.setResult(Integer.valueOf(0));
                         }
                     }
@@ -283,6 +312,13 @@ public class MainHook implements IXposedHookLoadPackage {
                 XposedHelpers.findAndHookMethod(pmClass, "getApplicationInfo", String.class, int.class, pkgInfoHook);
             } catch (Throwable ignored) {}
 
+            try {
+                Class<?> appFlagsClass = XposedHelpers.findClassIfExists("android.content.pm.PackageManager$ApplicationInfoFlags", classLoader);
+                if (appFlagsClass != null) {
+                    XposedHelpers.findAndHookMethod(pmClass, "getApplicationInfo", String.class, appFlagsClass, pkgInfoHook);
+                }
+            } catch (Throwable ignored) {}
+
             XposedHelpers.findAndHookMethod(pmClass, "getInstalledPackages", int.class, new XC_MethodHook() {
                 @Override
                 @SuppressWarnings("unchecked")
@@ -317,6 +353,23 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
             });
 
+            XposedHelpers.findAndHookMethod(pmClass, "queryIntentActivities", Intent.class, int.class, new XC_MethodHook() {
+                @Override
+                @SuppressWarnings("unchecked")
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    List<ResolveInfo> list = (List<ResolveInfo>) param.getResult();
+                    if (list != null) {
+                        List<ResolveInfo> filtered = new ArrayList<ResolveInfo>();
+                        for (ResolveInfo ri : list) {
+                            if (ri != null && ri.activityInfo != null && !BLOCKED_PACKAGES.contains(ri.activityInfo.packageName)) {
+                                filtered.add(ri);
+                            }
+                        }
+                        param.setResult(filtered);
+                    }
+                }
+            });
+
         } catch (Throwable t) {
             Log.e(TAG, "hookPackageManager error: " + t.getMessage());
         }
@@ -335,9 +388,86 @@ public class MainHook implements IXposedHookLoadPackage {
                         }
                     }
                 });
+
+                XposedHelpers.findAndHookMethod(netCapClass, "hasCapability", int.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                        int capability = ((Integer) param.args[0]).intValue();
+                        // NET_CAPABILITY_NOT_VPN = 15
+                        if (capability == 15) {
+                            param.setResult(Boolean.TRUE);
+                        }
+                    }
+                });
             }
         } catch (Throwable t) {
             Log.e(TAG, "hookNetworkCapabilities error: " + t.getMessage());
+        }
+    }
+
+    private void hookNetworkInterfaces(ClassLoader classLoader) {
+        try {
+            XposedHelpers.findAndHookMethod(NetworkInterface.class, "getNetworkInterfaces", new XC_MethodHook() {
+                @Override
+                @SuppressWarnings("unchecked")
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    Enumeration<NetworkInterface> orig = (Enumeration<NetworkInterface>) param.getResult();
+                    if (orig != null) {
+                        List<NetworkInterface> list = Collections.list(orig);
+                        List<NetworkInterface> filtered = new ArrayList<NetworkInterface>();
+                        for (NetworkInterface nif : list) {
+                            if (nif != null) {
+                                String name = nif.getName().toLowerCase();
+                                if (!name.contains("tun") && !name.contains("pcap") && !name.contains("ppp") && !name.contains("dummy")) {
+                                    filtered.add(nif);
+                                }
+                            }
+                        }
+                        param.setResult(Collections.enumeration(filtered));
+                    }
+                }
+            });
+
+            XposedHelpers.findAndHookMethod(NetworkInterface.class, "getName", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    String name = (String) param.getResult();
+                    if (name != null) {
+                        String lower = name.toLowerCase();
+                        if (lower.contains("tun") || lower.contains("pcap") || lower.contains("ppp")) {
+                            param.setResult("rmnet_data0");
+                        }
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            Log.e(TAG, "hookNetworkInterfaces error: " + t.getMessage());
+        }
+    }
+
+    private void hookActivityManager(ClassLoader classLoader) {
+        try {
+            Class<?> amClass = XposedHelpers.findClassIfExists("android.app.ActivityManager", classLoader);
+            if (amClass != null) {
+                XposedHelpers.findAndHookMethod(amClass, "getRunningAppProcesses", new XC_MethodHook() {
+                    @Override
+                    @SuppressWarnings("unchecked")
+                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                        List<ActivityManager.RunningAppProcessInfo> list = (List<ActivityManager.RunningAppProcessInfo>) param.getResult();
+                        if (list != null) {
+                            List<ActivityManager.RunningAppProcessInfo> filtered = new ArrayList<ActivityManager.RunningAppProcessInfo>();
+                            for (ActivityManager.RunningAppProcessInfo info : list) {
+                                if (info != null && !BLOCKED_PACKAGES.contains(info.processName)) {
+                                    filtered.add(info);
+                                }
+                            }
+                            param.setResult(filtered);
+                        }
+                    }
+                });
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "hookActivityManager error: " + t.getMessage());
         }
     }
 
@@ -351,6 +481,13 @@ public class MainHook implements IXposedHookLoadPackage {
                         String path = file.getAbsolutePath();
                         if (ROOT_FILES.contains(path) || (path.startsWith("/data/adb/") && !path.startsWith("/data/adb/service.d"))) {
                             param.setResult(Boolean.FALSE);
+                            return;
+                        }
+                        for (String pkg : BLOCKED_PACKAGES) {
+                            if (path.contains(pkg)) {
+                                param.setResult(Boolean.FALSE);
+                                return;
+                            }
                         }
                     }
                 }
@@ -362,17 +499,79 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private void hookHalconConnect(ClassLoader classLoader) {
         try {
+            // 1. Hook halcon.vip.vpn.util.NativeSecurity methods
             Class<?> secClass = XposedHelpers.findClassIfExists("halcon.vip.vpn.util.NativeSecurity", classLoader);
             if (secClass != null) {
-                XposedHelpers.findAndHookMethod(secClass, "checkSecurity", Context.class, XC_MethodReplacement.returnConstant(Integer.valueOf(0)));
-                Log.e(TAG, "Hooked halcon NativeSecurity.checkSecurity -> 0");
+                for (Method m : secClass.getDeclaredMethods()) {
+                    if ("checkSecurity".equals(m.getName())) {
+                        XposedBridge.hookMethod(m, XC_MethodReplacement.returnConstant(Integer.valueOf(0)));
+                        Log.e(TAG, "Hooked halcon NativeSecurity." + m.getName() + " -> 0");
+                    }
+                }
             }
 
+            // Also intercept System.loadLibrary to re-hook native methods once libnative-security is loaded
+            XposedHelpers.findAndHookMethod(System.class, "loadLibrary", String.class, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    String lib = (String) param.args[0];
+                    if ("native-security".equals(lib)) {
+                        try {
+                            Class<?> sc = XposedHelpers.findClassIfExists("halcon.vip.vpn.util.NativeSecurity", classLoader);
+                            if (sc != null) {
+                                for (Method m : sc.getDeclaredMethods()) {
+                                    if ("checkSecurity".equals(m.getName())) {
+                                        XposedBridge.hookMethod(m, XC_MethodReplacement.returnConstant(Integer.valueOf(0)));
+                                        Log.e(TAG, "Re-hooked halcon NativeSecurity." + m.getName() + " after loadLibrary -> 0");
+                                    }
+                                }
+                            }
+                        } catch (Throwable t) {
+                            Log.e(TAG, "Re-hook NativeSecurity error: " + t.getMessage());
+                        }
+                    }
+                }
+            });
+
+            // 2. Hook v3.b.m (Security check validator in SplashActivity and SocksHttpMainActivity)
             Class<?> bClass = XposedHelpers.findClassIfExists("v3.b", classLoader);
             if (bClass != null) {
-                XposedHelpers.findAndHookMethod(bClass, "m", Context.class, XC_MethodReplacement.returnConstant(Boolean.TRUE));
-                Log.e(TAG, "Hooked halcon v3.b.m -> true");
+                for (Method m : bClass.getDeclaredMethods()) {
+                    if ("m".equals(m.getName()) && m.getReturnType().equals(boolean.class)) {
+                        XposedBridge.hookMethod(m, XC_MethodReplacement.returnConstant(Boolean.TRUE));
+                        Log.e(TAG, "Hooked halcon v3.b." + m.getName() + " (" + Arrays.toString(m.getParameterTypes()) + ") -> true");
+                    }
+                }
             }
+
+            // 3. Hook m4.t.n (Security check in background VIP sync that kills the process)
+            Class<?> tClass = XposedHelpers.findClassIfExists("m4.t", classLoader);
+            if (tClass != null) {
+                for (Method m : tClass.getDeclaredMethods()) {
+                    if ("n".equals(m.getName())) {
+                        // Do not terminate process on security check
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                                Log.e(TAG, "m4.t.n called -> bypassing security check kill");
+                            }
+                        });
+                        Log.e(TAG, "Hooked halcon m4.t.n");
+                    }
+                }
+            }
+
+            // 4. Hook m4.n.onClick (The dialog button click that invokes finishAffinity & killProcess)
+            Class<?> nClass = XposedHelpers.findClassIfExists("m4.n", classLoader);
+            if (nClass != null) {
+                for (Method m : nClass.getDeclaredMethods()) {
+                    if ("onClick".equals(m.getName())) {
+                        XposedBridge.hookMethod(m, XC_MethodReplacement.returnConstant(null));
+                        Log.e(TAG, "Hooked halcon m4.n.onClick -> NOP");
+                    }
+                }
+            }
+
         } catch (Throwable t) {
             Log.e(TAG, "hookHalconConnect error: " + t.getMessage());
         }
@@ -388,14 +587,12 @@ public class MainHook implements IXposedHookLoadPackage {
                 Log.e(TAG, "CFE class o.s00730073s00730073s not found!");
             }
 
-            // 1. Huawei AAID InitProvider
             Class<?> initProvClass = XposedHelpers.findClassIfExists("com.huawei.hms.aaid.InitProvider", classLoader);
             if (initProvClass != null) {
                 XposedHelpers.findAndHookMethod(initProvClass, "onCreate", XC_MethodReplacement.returnConstant(Boolean.TRUE));
                 Log.e(TAG, "Hooked CFE com.huawei.hms.aaid.InitProvider.onCreate -> true");
             }
 
-            // 2. Firebase InitProvider
             Class<?> fbClass = XposedHelpers.findClassIfExists("com.google.firebase.provider.FirebaseInitProvider", classLoader);
             if (fbClass != null) {
                 XposedHelpers.findAndHookMethod(fbClass, "onCreate", new XC_MethodHook() {
@@ -420,7 +617,6 @@ public class MainHook implements IXposedHookLoadPackage {
                 Log.e(TAG, "Hooked CFE FirebaseInitProvider.onCreate -> bypass DexGuard");
             }
 
-            // 3. Huawei AGConnect InitializeProvider
             Class<?> agcProvClass = XposedHelpers.findClassIfExists("com.huawei.agconnect.core.provider.AGConnectInitializeProvider", classLoader);
             if (agcProvClass != null) {
                 XposedHelpers.findAndHookMethod(agcProvClass, "onCreate", new XC_MethodHook() {
@@ -445,14 +641,12 @@ public class MainHook implements IXposedHookLoadPackage {
                 Log.e(TAG, "Hooked CFE AGConnectInitializeProvider.onCreate -> bypass DexGuard");
             }
 
-            // 4. Huawei Push Provider
             Class<?> pushProvClass = XposedHelpers.findClassIfExists("com.huawei.hms.support.api.push.PushProvider", classLoader);
             if (pushProvClass != null) {
                 XposedHelpers.findAndHookMethod(pushProvClass, "onCreate", XC_MethodReplacement.returnConstant(Boolean.TRUE));
                 Log.e(TAG, "Hooked CFE PushProvider.onCreate -> true");
             }
 
-            // 5. AndroidX FileProvider
             Class<?> fileProvClass = XposedHelpers.findClassIfExists("androidx.core.content.FileProvider", classLoader);
             if (fileProvClass != null) {
                 XposedHelpers.findAndHookMethod(fileProvClass, "onCreate", XC_MethodReplacement.returnConstant(Boolean.TRUE));
