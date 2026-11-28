@@ -1,16 +1,20 @@
 package byw.fake.mobiledata;
 
+import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
 import android.net.NetworkInfo;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
-import android.os.Build;
 import android.telephony.TelephonyManager;
 import android.util.Log;
 
+import java.lang.reflect.Method;
+
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XC_MethodReplacement;
+import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
@@ -24,13 +28,18 @@ public class MainHook implements IXposedHookLoadPackage {
             return;
         }
 
-        Log.d(TAG, "Injected Fake Mobile Data into: " + lpparam.packageName);
+        Log.i(TAG, "Injected Fake Mobile Data into: " + lpparam.packageName);
 
         hookNetworkCapabilities(lpparam.classLoader);
         hookNetworkInfo(lpparam.classLoader);
         hookConnectivityManager(lpparam.classLoader);
-        hookWifiManager(lpparam.classLoader);
         hookTelephonyManager(lpparam.classLoader);
+
+        if ("com.halcon.connect".equals(lpparam.packageName)) {
+            hookHalconConnect(lpparam.classLoader);
+        } else {
+            hookWifiManager(lpparam.classLoader);
+        }
     }
 
     private void hookNetworkCapabilities(ClassLoader classLoader) {
@@ -38,22 +47,19 @@ public class MainHook implements IXposedHookLoadPackage {
             Class<?> netCapClass = XposedHelpers.findClassIfExists("android.net.NetworkCapabilities", classLoader);
             if (netCapClass == null) return;
 
-            // Falsificar transportes: CELLULAR = true, WIFI/ETHERNET/VPN = false
+            // Reportar soporte de datos celulares sin romper WiFi ni VPN existentes
             XposedHelpers.findAndHookMethod(netCapClass, "hasTransport", int.class, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                     int transport = ((Integer) param.args[0]).intValue();
                     if (transport == NetworkCapabilities.TRANSPORT_CELLULAR) {
                         param.setResult(Boolean.TRUE);
-                    } else if (transport == NetworkCapabilities.TRANSPORT_WIFI
-                            || transport == NetworkCapabilities.TRANSPORT_ETHERNET
-                            || transport == NetworkCapabilities.TRANSPORT_VPN) {
-                        param.setResult(Boolean.FALSE);
                     }
+                    // Preservar TRANSPORT_WIFI y TRANSPORT_VPN para enrutamiento físico
                 }
             });
 
-            // Falsificar capacidades: Datos móviles siempre tienen límite (METERED = true, NOT_METERED = false)
+            // Falsificar capacidades: Datos móviles medidos (METERED = true)
             XposedHelpers.findAndHookMethod(netCapClass, "hasCapability", int.class, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
@@ -67,16 +73,6 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
             });
 
-            // Retornar solo transporte CELLULAR en getTransportTypes
-            try {
-                XposedHelpers.findAndHookMethod(netCapClass, "getTransportTypes", new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                        param.setResult(new int[]{NetworkCapabilities.TRANSPORT_CELLULAR});
-                    }
-                });
-            } catch (Throwable ignored) {}
-
         } catch (Throwable t) {
             Log.e(TAG, "hookNetworkCapabilities error: " + t.getMessage());
         }
@@ -87,6 +83,7 @@ public class MainHook implements IXposedHookLoadPackage {
             Class<?> niClass = XposedHelpers.findClassIfExists("android.net.NetworkInfo", classLoader);
             if (niClass == null) return;
 
+            // Siempre reportar tipo MOBILE y subtipo LTE
             XposedHelpers.findAndHookMethod(niClass, "getType", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
@@ -104,7 +101,6 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(niClass, "getSubtype", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                    // NETWORK_TYPE_LTE = 13 (o NETWORK_TYPE_NR = 20 para 5G)
                     param.setResult(Integer.valueOf(TelephonyManager.NETWORK_TYPE_LTE));
                 }
             });
@@ -113,6 +109,13 @@ public class MainHook implements IXposedHookLoadPackage {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                     param.setResult("LTE");
+                }
+            });
+
+            XposedHelpers.findAndHookMethod(niClass, "getExtraInfo", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    param.setResult("internet");
                 }
             });
 
@@ -144,13 +147,6 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
             });
 
-            XposedHelpers.findAndHookMethod(niClass, "getExtraInfo", new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                    param.setResult("internet");
-                }
-            });
-
         } catch (Throwable t) {
             Log.e(TAG, "hookNetworkInfo error: " + t.getMessage());
         }
@@ -165,16 +161,6 @@ public class MainHook implements IXposedHookLoadPackage {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                     param.setResult(Boolean.TRUE);
-                }
-            });
-
-            XposedHelpers.findAndHookMethod(cmClass, "getNetworkInfo", int.class, new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                    int networkType = ((Integer) param.args[0]).intValue();
-                    if (networkType == ConnectivityManager.TYPE_WIFI) {
-                        param.setResult(null);
-                    }
                 }
             });
 
@@ -207,7 +193,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 XposedHelpers.findAndHookMethod(wiClass, "getBSSID", new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                        param.setResult(null);
+                        param.setResult("02:00:00:00:00:00");
                     }
                 });
 
@@ -259,6 +245,63 @@ public class MainHook implements IXposedHookLoadPackage {
 
         } catch (Throwable t) {
             Log.e(TAG, "hookTelephonyManager error: " + t.getMessage());
+        }
+    }
+
+    private void hookHalconConnect(ClassLoader classLoader) {
+        try {
+            // 1. Bypass check de bloqueo WiFi en o4.o.h()
+            Class<?> oClass = XposedHelpers.findClassIfExists("o4.o", classLoader);
+            if (oClass != null) {
+                for (Method m : oClass.getDeclaredMethods()) {
+                    if (m.getName().equals("h") && m.getReturnType() == boolean.class) {
+                        XposedBridge.hookMethod(m, XC_MethodReplacement.returnConstant(Boolean.FALSE));
+                        Log.i(TAG, "Halcon: Hooked o4.o.h() -> return false (Bypass Bloqueo Wi-Fi)");
+                    }
+                }
+            }
+
+            // 2. Bypass de restricción Wi-Fi en NativeSecurity
+            Class<?> secClass = XposedHelpers.findClassIfExists("halcon.vip.vpn.util.NativeSecurity", classLoader);
+            if (secClass != null) {
+                try {
+                    Method getWifiMode = secClass.getDeclaredMethod("getWifiRestrictionMode");
+                    XposedBridge.hookMethod(getWifiMode, XC_MethodReplacement.returnConstant(Integer.valueOf(0)));
+                    Log.i(TAG, "Halcon: Hooked NativeSecurity.getWifiRestrictionMode() -> 0");
+                } catch (Throwable t) {
+                    Log.e(TAG, "Error hooking getWifiRestrictionMode: " + t.getMessage());
+                }
+
+                try {
+                    Method isWhitelisted = secClass.getDeclaredMethod("isWhitelistedDevice", Context.class);
+                    XposedBridge.hookMethod(isWhitelisted, XC_MethodReplacement.returnConstant(Boolean.TRUE));
+                    Log.i(TAG, "Halcon: Hooked NativeSecurity.isWhitelistedDevice() -> true");
+                } catch (Throwable t) {
+                    Log.e(TAG, "Error hooking isWhitelistedDevice: " + t.getMessage());
+                }
+
+                try {
+                    Method verifyToken = secClass.getDeclaredMethod("verifyTimeToken", Context.class, long.class, String.class);
+                    XposedBridge.hookMethod(verifyToken, XC_MethodReplacement.returnConstant(Boolean.TRUE));
+                    Log.i(TAG, "Halcon: Hooked NativeSecurity.verifyTimeToken() -> true");
+                } catch (Throwable t) {
+                    Log.e(TAG, "Error hooking verifyTimeToken: " + t.getMessage());
+                }
+            }
+
+            // 3. Garantizar tiempo de conexión ilimitado en y4.C1475j.i()
+            Class<?> jClass = XposedHelpers.findClassIfExists("y4.C1475j", classLoader);
+            if (jClass != null) {
+                for (Method m : jClass.getDeclaredMethods()) {
+                    if (m.getName().equals("i") && m.getReturnType() == long.class) {
+                        XposedBridge.hookMethod(m, XC_MethodReplacement.returnConstant(Long.valueOf(86400000L)));
+                        Log.i(TAG, "Halcon: Hooked y4.C1475j.i() -> return 86400000 ms (24h)");
+                    }
+                }
+            }
+
+        } catch (Throwable t) {
+            Log.e(TAG, "hookHalconConnect error: " + t.getMessage());
         }
     }
 }
